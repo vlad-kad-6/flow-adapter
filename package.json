@@ -7,7 +7,8 @@
   },
   "scripts": {
     "login": "node src/cli.ts login",
-    "gen": "node src/cli.ts gen"
+    "gen": "node src/cli.ts gen",
+    "video": "node src/cli.ts video"
   },
   "dependencies": {
     "playwright-core": "1.58.0"

@@ -41,8 +41,39 @@ export async function ensureProject(page: Page, name: string): Promise<string> {
   return page.url();
 }
 
-const agentPanel = (page: Page) => page.locator('flow-agent-panel');
+export const agentPanel = (page: Page) => page.locator('flow-agent-panel');
 const agentEditor = (page: Page) => agentPanel(page).locator('.ProseMirror[contenteditable="true"]');
+
+/**
+ * Starts a fresh agent session, so context does not pile up: "New session" (edit_square) sits in the header
+ * in the older UI and behind the session history button (forum) in the current one.
+ */
+export async function newSession(page: Page): Promise<void> {
+  const panel = agentPanel(page);
+  const fresh = iconButton(panel, 'edit_square').first();
+  if (!(await fresh.isVisible().catch(() => false))) await iconButton(panel, 'forum').first().click().catch(() => {});
+  if (await fresh.waitFor({ state: 'visible', timeout: 5000 }).then(() => true, () => false)) {
+    await fresh.click();
+    await page.waitForTimeout(1000);
+  }
+}
+
+/** Sends a message to the agent. Returns the reply count before it, for `isIdle`. */
+export async function send(page: Page, text: string, tag: string): Promise<number> {
+  const panel = agentPanel(page);
+  await agentEditor(page).click();
+  await page.keyboard.insertText(text);
+  if (process.env.FLOW_DEBUG_DIR) await page.screenshot({ path: `${process.env.FLOW_DEBUG_DIR}/${tag}-send.png` });
+  const replies = await iconButton(panel, 'thumb_up').count();
+  await iconButton(panel, 'arrow_forward').last().click();
+  return replies;
+}
+
+/** The session may hold earlier replies: done = one more feedback row (thumb_up) than before, and no stop button. */
+export async function isIdle(page: Page, replies: number): Promise<boolean> {
+  const panel = agentPanel(page);
+  return (await iconButton(panel, 'thumb_up').count()) > replies && (await iconButton(panel, 'stop').count()) === 0;
+}
 
 export interface BatchItem {
   name: string;
@@ -57,7 +88,7 @@ export interface BatchResult {
 }
 
 /** The video the images belong to, so every frame is drawn in its world (era, place, looks, style). */
-const contextBlock = (context: string) => (context ? [`Context: ${context}`, ''] : []);
+export const contextBlock = (context: string) => (context ? [`Context: ${context}`, ''] : []);
 
 export function editMessage(item: BatchItem, aspect: string, context = ''): string {
   return [
@@ -134,32 +165,18 @@ export function batchMessage(items: BatchItem[], aspect: string, context = '', c
  * the agent renames the images, and the project search (by the batch token) finds them.
  */
 export async function generateBatch(page: Page, token: string, items: BatchItem[], aspect: string, context = '', characterRef = ''): Promise<BatchResult> {
-  const panel = agentPanel(page);
-  // Fresh session per batch, so context does not pile up: "New session" (edit_square) sits in the header
-  // in the older UI and behind the session history button (forum) in the current one.
-  const fresh = iconButton(panel, 'edit_square').first();
-  if (!(await fresh.isVisible().catch(() => false))) await iconButton(panel, 'forum').first().click().catch(() => {});
-  if (await fresh.waitFor({ state: 'visible', timeout: 5000 }).then(() => true, () => false)) {
-    await fresh.click();
-    await page.waitForTimeout(1000);
-  }
-
+  await newSession(page);
   const edit = items.length === 1 && items[0]!.ref ? items[0]! : null;
   if (edit) await attachImage(page, edit.ref!, `up_${token}`);
   else if (characterRef) await attachImage(page, characterRef, `up_${token}_hero`);
-  await agentEditor(page).click();
-  await page.keyboard.insertText(edit ? editMessage(edit, aspect, context) : batchMessage(items, aspect, context, !!characterRef));
-  // The session may hold earlier replies: done = one more feedback row (thumb_up) than before, and no stop button.
-  if (process.env.FLOW_DEBUG_DIR) await page.screenshot({ path: `${process.env.FLOW_DEBUG_DIR}/${token}-send.png` });
-  const replies = await iconButton(panel, 'thumb_up').count();
-  await iconButton(panel, 'arrow_forward').last().click();
+  const replies = await send(page, edit ? editMessage(edit, aspect, context) : batchMessage(items, aspect, context, !!characterRef), token);
   const deadline = Date.now() + GEN_TIMEOUT_MS;
   await page.waitForTimeout(3000);
-  while ((await iconButton(panel, 'thumb_up').count()) <= replies || (await iconButton(panel, 'stop').count()) > 0) {
+  while (!(await isIdle(page, replies))) {
     if (Date.now() > deadline) throw new Error('agent reply timed out');
     await page.waitForTimeout(1500);
   }
-  const reply = (await panel.innerText()).slice(-400);
+  const reply = (await agentPanel(page).innerText()).slice(-400);
 
   const wanted = new Set(items.map((it) => it.name));
   const found = new Map<string, { url: string; width: number; height: number }>();
@@ -172,19 +189,22 @@ export async function generateBatch(page: Page, token: string, items: BatchItem[
   return { found, reply };
 }
 
-/** Filters the project grid by `query` and collects tile name → image, scrolling through the virtual grid. */
-export async function searchTiles(page: Page, query: string) {
+/** Filters the project grid by `query`. Results come as a short "text matches" section; the rest hide behind "Show more results". */
+export async function searchFor(page: Page, query: string): Promise<void> {
   const search = page.locator('input.search-input');
   await search.fill(query);
   await search.press('Enter');
   await page.waitForTimeout(2000);
-  // Results come as a short "text matches" section; the rest hide behind "Show more results".
   const more = page.locator('button:has-text("Показать другие результаты"), button:has-text("Show more results"), button:has-text("Show other results")').first();
   for (let i = 0; i < 10 && (await more.isVisible().catch(() => false)); i++) {
     await more.click().catch(() => {});
     await page.waitForTimeout(2000);
   }
+}
 
+/** Filters the project grid by `query` and collects tile name → image, scrolling through the virtual grid. */
+export async function searchTiles(page: Page, query: string) {
+  await searchFor(page, query);
   const tiles = new Map<string, { url: string; width: number; height: number }>();
   for (let i = 0; i < 20; i++) {
     const before = tiles.size;
@@ -207,19 +227,19 @@ export async function searchTiles(page: Page, query: string) {
   return tiles;
 }
 
-async function clearSearch(page: Page) {
+export async function clearSearch(page: Page): Promise<void> {
   const search = page.locator('input.search-input');
   await search.fill('');
   await search.press('Enter');
 }
 
 export async function download(ctx: BrowserContext, url: string): Promise<{ body: Buffer; ext: string }> {
-  // Grid thumbnails are resized webp (=s1600-rw); =s0 asks for the original.
+  // Grid thumbnails are resized webp (=s1600-rw); =s0 asks for the original. Video URLs carry no size suffix.
   const full = url.replace(/=s\d+(-rw)?$/, '=s0');
   let res = await ctx.request.get(full);
   if (!res.ok() && full !== url) res = await ctx.request.get(url);
   if (!res.ok()) throw new Error(`download ${res.status()} ${url.slice(0, 80)}`);
   const type = res.headers()['content-type'] ?? '';
-  const ext = type.includes('png') ? 'png' : type.includes('webp') ? 'webp' : 'jpg';
+  const ext = type.startsWith('video/') ? 'mp4' : type.includes('png') ? 'png' : type.includes('webp') ? 'webp' : 'jpg';
   return { body: await res.body(), ext };
 }

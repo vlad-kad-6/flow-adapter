@@ -7,7 +7,7 @@ import { chromium, type Browser, type BrowserContext } from 'playwright-core';
 // A real browser is spawned by us and Playwright attaches over CDP. Launching through
 // Playwright adds --enable-automation / navigator.webdriver, and Google refuses sign-in there.
 export const BROWSER_BIN = process.env.FLOW_BROWSER ?? '/usr/bin/brave';
-export const PROFILES_DIR = resolve(import.meta.dirname, '../profiles');
+export const PROFILES_DIR = resolve(process.env.FLOW_PROFILES_DIR ?? resolve(import.meta.dirname, '../profiles'));
 
 export interface Session {
   browser: Browser;
