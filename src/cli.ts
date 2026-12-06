@@ -2,7 +2,7 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { PROFILES_DIR, spawnBrowser } from './browser.ts';
-import { run } from './runner.ts';
+import { type PromptItem, run } from './runner.ts';
 
 const [cmd, ...rest] = process.argv.slice(2);
 
@@ -31,12 +31,16 @@ async function gen(argv: string[]) {
       retries: { type: 'string', default: '1' },
       aspect: { type: 'string', default: '16:9' },
       hidden: { type: 'boolean', default: false },
+      'context-file': { type: 'string' },
+      'character-ref': { type: 'string' },
     },
   });
 
-  const prompts = [
+  // One prompt per line; a JSON line {"prompt","ref"} edits the local image at ref.
+  const parse = (l: string): PromptItem => (l.startsWith('{') ? (JSON.parse(l) as { prompt: string; ref: string }) : l);
+  const prompts: PromptItem[] = [
     ...positionals,
-    ...(values.file ? readFileSync(values.file, 'utf8').split('\n').map((l) => l.trim()).filter((l) => l && !l.startsWith('#')) : []),
+    ...(values.file ? readFileSync(values.file, 'utf8').split('\n').map((l) => l.trim()).filter((l) => l && !l.startsWith('#')).map(parse) : []),
   ];
   if (!prompts.length) throw new Error('no prompts: pass them as arguments or via -f prompts.txt (one per line)');
 
@@ -56,6 +60,8 @@ async function gen(argv: string[]) {
     retries: Number(values.retries),
     hidden: values.hidden,
     aspect: values.aspect,
+    context: values['context-file'] ? readFileSync(values['context-file'], 'utf8').trim() : '',
+    characterRef: values['character-ref'] ?? '',
   });
   const failed = results.filter((r) => !r.file);
   console.log(`done: ${results.length - failed.length}/${results.length} ok → ${outDir}`);
@@ -80,5 +86,7 @@ switch (cmd) {
       --batch 10     prompts per agent request (the agent renames images to match them)
       --rpm 10       max images per minute per account
       --tabs 1       parallel agent sessions per account
-      --aspect 16:9  --hidden (off-screen window)`);
+      --aspect 16:9  --hidden (off-screen window)
+      --context-file what the video is (topic, era, style); sent at the top of every agent message
+      --character-ref model sheet of the recurring hero, attached to every batch message`);
 }

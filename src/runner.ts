@@ -4,9 +4,12 @@ import { join } from 'node:path';
 import { openSession, type Session } from './browser.ts';
 import { download, ensureProject, generateBatch } from './flow.ts';
 
+/** A prompt, or an edit of a local image (sent alone, with the image attached). */
+export type PromptItem = string | { prompt: string; ref: string };
+
 export interface RunOptions {
   accounts: string[];
-  prompts: string[];
+  prompts: PromptItem[];
   outDir: string;
   project: string;
   tabsPerAccount: number;
@@ -15,6 +18,10 @@ export interface RunOptions {
   retries: number;
   hidden: boolean;
   aspect: string;
+  /** What the video is: sent at the top of every agent message. */
+  context?: string;
+  /** Model sheet of the recurring hero, attached to every batch message (not to edits). */
+  characterRef?: string;
 }
 
 export interface JobResult {
@@ -55,10 +62,17 @@ const log = (tag: string, msg: string) => console.log(`${new Date().toISOString(
 
 export async function run(opts: RunOptions): Promise<JobResult[]> {
   mkdirSync(opts.outDir, { recursive: true });
-  const queue = opts.prompts.map((prompt, index) => ({ prompt, index, attempts: 0 }));
-  const results: JobResult[] = opts.prompts.map((prompt, index) => ({ index, prompt }));
+  const queue = opts.prompts.map((p, index) => ({ prompt: typeof p === 'string' ? p : p.prompt, ref: typeof p === 'string' ? undefined : p.ref, index, attempts: 0 }));
+  const results: JobResult[] = queue.map(({ prompt, index }) => ({ index, prompt }));
   const pad = String(opts.prompts.length - 1).length;
   const batchSize = Math.min(opts.batchSize, opts.perMinute);
+  // Edits go one per message (one attachment each); plain prompts are batched up to batchSize.
+  const take = () => {
+    if (!queue.length) return [];
+    if (queue[0]!.ref) return queue.splice(0, 1);
+    const n = queue.findIndex((j) => j.ref);
+    return queue.splice(0, Math.min(batchSize, n < 0 ? queue.length : n));
+  };
 
   const runAccount = async (account: string) => {
     let session: Session | undefined;
@@ -76,17 +90,17 @@ export async function run(opts: RunOptions): Promise<JobResult[]> {
         pages.map(async (page, tab) => {
           const tag = `${account}#${tab}`;
           if (tab > 0) await page.goto(projectUrl, { waitUntil: 'domcontentloaded' });
-          for (let jobs = queue.splice(0, batchSize); jobs.length; jobs = queue.splice(0, batchSize)) {
+          for (let jobs = take(); jobs.length; jobs = take()) {
             // Unique per batch so the project search returns only this batch's images.
             const token = `fb${randomBytes(3).toString('hex')}`;
-            const items = jobs.map((job, n) => ({ job, name: `${token}_${n}`, prompt: job.prompt }));
+            const items = jobs.map((job, n) => ({ job, name: `${token}_${n}`, prompt: job.prompt, ref: job.ref }));
             for (const job of jobs) job.attempts++;
 
             await limiter.acquire(jobs.length);
             log(tag, `→ batch ${token}: #${jobs.map((j) => j.index).join(', #')}`);
             let missing = items;
             try {
-              const res = await generateBatch(page, token, items, opts.aspect);
+              const res = await generateBatch(page, token, items, opts.aspect, opts.context ?? '', opts.characterRef ?? '');
               for (const it of items) {
                 const img = res.found.get(it.name);
                 if (!img) continue;
